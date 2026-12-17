@@ -19,6 +19,11 @@ class APCng implements Adapter
     private const MAX_LOOPS = 10;
 
     /**
+     * @var int ttl for all apcu entries reserved for prometheus
+     */
+    private $ttl;
+
+    /**
      * @var int
      */
     private $precisionMultiplier;
@@ -39,11 +44,6 @@ class APCng implements Adapter
      * @var array<string, array<mixed>>
      */
     private $metaCache = [];
-
-    /**
-     * @var int ttl for all apcu entries reserved for prometheus
-     */
-    private $ttl;
 
     /**
      * APCng constructor.
@@ -155,17 +155,17 @@ class APCng implements Adapter
         // Check if sample counter for this timestamp already exists, so we can deterministically
         // store observations+counts, one key per second
         // Atomic increment of the observation counter, or initialize if new
-        $sampleCount = apcu_fetch($sampleCountKey);
-
-        if ($sampleCount === false) {
-            $sampleCount = 0;
-            apcu_add($sampleCountKey, $sampleCount, $data['maxAgeSeconds']);
+        if (apcu_fetch($sampleCountKey) === false) {
+            apcu_add($sampleCountKey, 0, $data['maxAgeSeconds']);
         }
 
-        $this->doIncrementKeyWithValue($sampleCountKey, 1);
+        $sampleCount = apcu_inc($sampleCountKey);
+        if ($sampleCount === false) { /** @phpstan-ignore-line */
+            throw new RuntimeException('Failed to increment summary sample counter');
+        }
 
         // We now have a deterministic keyname for this observation; let's save the observed value
-        $sampleKey = $sampleKeyPrefix . '.' . $sampleCount;
+        $sampleKey = $sampleKeyPrefix . '.' . ($sampleCount - 1);
         apcu_add($sampleKey, $data['value'], $data['maxAgeSeconds']);
     }
 
@@ -261,7 +261,7 @@ class APCng implements Adapter
                 $data['name'],
                 $label,
                 'label'
-            ]), isset($data['labelValues']) ? $data['labelValues'][$seq] : ''); // may not need the isset check
+            ]), isset($data['labelValues']) ? (string)$data['labelValues'][$seq] : ''); // may not need the isset check
         }
     }
 
@@ -438,11 +438,11 @@ class APCng implements Adapter
      *  [12] => ['/metrics', 'put', 'success'], [13] => ['/metrics', 'put', 'fail'],     [14] => ['/metrics', 'get', 'success'],
      *  [15] => ['/metrics', 'get', 'fail'],    [16] => ['/metrics', 'post', 'success'], [17] => ['/metrics', 'post', 'fail']
      * @param array<array> $labelValues
-     * @return Generator<array>
+     * @return \Generator<array>
      */
     private function buildPermutationTree(array $labelValues): \Generator /** @phpstan-ignore-line */
     {
-        if ([] != $labelValues) {
+        if (count($labelValues) > 0) {
             $lastIndex = array_key_last($labelValues);
             $currentValue = array_pop($labelValues);
             if ($currentValue != null) {
@@ -832,7 +832,7 @@ class APCng implements Adapter
      */
     private function convertToIncrementalInteger($val): int
     {
-        return intval($val * $this->precisionMultiplier);
+        return @intval($val * $this->precisionMultiplier);
     }
 
     private function convertIncrementalIntegerToFloat(int $val): float
@@ -857,7 +857,7 @@ class APCng implements Adapter
      */
     private function encodeLabelValues(array $values): string
     {
-        $json = json_encode($values);
+        $json = json_encode(array_map("strval", $values));
         if (false === $json) {
             throw new RuntimeException(json_last_error_msg());
         }
